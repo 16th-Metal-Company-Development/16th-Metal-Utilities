@@ -1,625 +1,144 @@
-params
-[
-    ["_entity", objNull, [objNull]],
-    ["_source", objNull, [objNull]],
-    ["_destination", objNull, [objNull]]
-];
+/*
+    Teleports one LOCAL entity from portal trigger _source to its twin _destination.
+    Called by fn_modulePortal's monitor loop for each local entity inside _source.
+
+    Compact rewrite (2026-12-05). Same behaviour as the original except:
+      - filter (logics, cameras) and size check added
+      - exits just OUTSIDE the destination face instead of mirrored depth inside it
+      - MET_portalBlockedID + release monitor removed: landing outside the destination
+        volume means its trigger can't see you, so there is nothing to block
+*/
+params [["_entity", objNull, [objNull]], ["_source", objNull, [objNull]], ["_destination", objNull, [objNull]]];
 
 if (
     isNull _entity ||
     {isNull _source} ||
     {isNull _destination} ||
+    {_entity isKindOf "Logic"} ||
+    {typeOf _entity == "camera"} ||
     {_source isEqualTo _destination} ||
     {!local _entity} ||
+    {_entity getVariable ["MET_portalTeleportPending", false]} ||
     {
-        _entity getVariable
-        [
-            "MET_portalTeleportPending",
-            false
-        ]
+        // TRUE = too big for the portal face. Infantry exempt (pose-inflated boxes).
+        !(_entity isKindOf "CAManBase") &&
+        {
+            (boundingBoxReal _entity) params ["_bbMin", "_bbMax"];
+            private _size = _bbMax vectorDiff _bbMin;                       // [width, length, height]
+            (triggerArea _source) params ["_halfW", "", "_angle", "", "_halfH"];  // "" skips an element
+            private _rel    = (getDir _entity) - _angle;
+            private _across = abs ((_size # 0) * cos _rel) + abs ((_size # 1) * sin _rel);
+            (_across - 0.25 > 2 * _halfW) || {_halfH > 0 && {(_size # 2) - 0.25 > 2 * _halfH}}
+        }
     }
-) exitWith
+) exitWith { false };
+
+_entity setVariable ["MET_portalTeleportPending", true];
+
+[_entity, _source, _destination] spawn
 {
-    false
-};
+    params ["_entity", "_source", "_destination"];
 
-_entity setVariable
-[
-    "MET_portalTeleportPending",
-    true,
-    false
-];
-
-[
-    _entity,
-    _source,
-    _destination
-]
-spawn
-{
-    params
-    [
-        "_entity",
-        "_source",
-        "_destination"
-    ];
-
-    private _clearPending =
+    private _module = _source getVariable ["MET_portalModule", objNull];
+    if (isNull _module || {isNull (_destination getVariable ["MET_portalModule", objNull])}) exitWith
     {
-        params ["_object"];
-
-        if (!isNull _object) then
-        {
-            _object setVariable
-            [
-                "MET_portalTeleportPending",
-                false,
-                false
-            ];
-        };
+        _entity setVariable ["MET_portalTeleportPending", false];
     };
 
-    private _sourceModule =
-        _source getVariable
-        [
-            "MET_portalModule",
-            objNull
-        ];
+    // Source portal settings. Eden attributes can arrive as strings, so coerce.
+    private _fade   = _module getVariable ["FadeOut", false];
+    private _time   = _module getVariable ["FadeTime", 0];
+    private _sound  = _module getVariable ["SoundPath", ""];
+    private _freeze = _module getVariable ["FreezeOnTransit", true];
+    if !(_fade   isEqualType true) then { _fade   = parseNumber str _fade > 0 };
+    if !(_freeze isEqualType true) then { _freeze = parseNumber str _freeze > 0 };
+    if !(_time   isEqualType 0)    then { _time   = parseNumber str _time };
+    if !(_sound  isEqualType "")   then { _sound  = str _sound };
 
-    private _destinationModule =
-        _destination getVariable
-        [
-            "MET_portalModule",
-            objNull
-        ];
+    private _useFade   = _fade && {_time > 0};
+    private _useFreeze = _useFade && {_freeze};
 
-    if (
-        isNull _entity ||
-        {isNull _source} ||
-        {isNull _destination} ||
-        {isNull _sourceModule} ||
-        {isNull _destinationModule}
-    ) exitWith
+    // Human players riding along, incl. Zeus remote-controlling AI.
+    // [a, b] select bool picks b when true.
+    private _players = [];
     {
-        [_entity] call _clearPending;
-    };
-
-    private _destinationID =
-        _destination getVariable
-        [
-            "MET_portalID",
-            ""
-        ];
-
-    if (_destinationID isEqualTo "") then
-    {
-        _destinationID =
-            [_destinationModule] call MET_fnc_getPortalID;
-    };
-
-    if (_destinationID isEqualTo "") exitWith
-    {
-        systemChat
-            "[MET Portals] Could not determine the destination portal ID.";
-
-        [_entity] call _clearPending;
-    };
-
-    /*
-        These settings belong only to the source portal being entered.
-    */
-    private _fadeEnabled =
-        _sourceModule getVariable
-        [
-            "FadeOut",
-            false
-        ];
-
-    private _fadeTime =
-        _sourceModule getVariable
-        [
-            "FadeTime",
-            0
-        ];
-
-    private _soundPath =
-        _sourceModule getVariable
-        [
-            "SoundPath",
-            ""
-        ];
-
-    private _freezeOnTransit =
-        _sourceModule getVariable
-        [
-            "FreezeOnTransit",
-            true
-        ];
-
-    if !(_fadeEnabled isEqualType true) then
-    {
-        _fadeEnabled =
-            parseNumber str _fadeEnabled > 0;
-    };
-
-    if !(_freezeOnTransit isEqualType true) then
-    {
-        _freezeOnTransit =
-            parseNumber str _freezeOnTransit > 0;
-    };
-
-    if !(_fadeTime isEqualType 0) then
-    {
-        _fadeTime =
-            parseNumber str _fadeTime;
-    };
-
-    if !(_soundPath isEqualType "") then
-    {
-        _soundPath =
-            str _soundPath;
-    };
-
-    private _useFade =
-        _fadeEnabled &&
-        {_fadeTime > 0};
-
-    private _useTransitFreeze =
-        _useFade &&
-        {_freezeOnTransit};
-
-    /*
-        Locate every human player affected by the teleport, including
-        passengers and Zeus players remotely controlling AI.
-    */
-    private _affectedPlayers = [];
-
-    private _occupants =
-        if (_entity isKindOf "Man") then
-        {
-            [_entity]
-        }
-        else
-        {
-            crew _entity
-        };
-
-    {
-        private _humanPlayer =
-            if (isPlayer _x) then
-            {
-                _x
-            }
-            else
-            {
-                remoteControlled _x
-            };
-
-        if (!isNull _humanPlayer) then
-        {
-            _affectedPlayers pushBackUnique _humanPlayer;
-        };
+        private _p = [remoteControlled _x, _x] select (isPlayer _x);
+        if (!isNull _p) then { _players pushBackUnique _p };
     }
-    forEach _occupants;
+    forEach ([[_entity], crew _entity] select !(_entity isKindOf "Man"));
 
-    private _sendTransition =
+    // remoteExecCall to a player object runs on that player's machine, including
+    // this one when the player is local, so no local/remote branch is needed.
+    private _transition =
     {
-        params
-        [
-            "_players",
-            "_mode",
-            "_duration",
-            "_sound"
-        ];
-
-        private _arguments =
-        [
-            _mode,
-            _duration,
-            _sound
-        ];
-
+        params ["_mode", "_snd"];
+        if (_players isNotEqualTo []) then
         {
-            if (
-                hasInterface &&
-                {_x isEqualTo player}
-            ) then
-            {
-                _arguments call
-                    MET_fnc_portalClientTransition;
-            }
-            else
-            {
-                _arguments remoteExecCall
-                [
-                    "MET_fnc_portalClientTransition",
-                    _x
-                ];
-            };
-        }
-        forEach _players;
-    };
-
-    /*
-        When freezing, preserve the transform and velocity from the instant
-        the entity entered the portal.
-    */
-    private _frozenPosition = [];
-    private _frozenVectorDir = [];
-    private _frozenVectorUp = [];
-    private _frozenVelocity = [];
-
-    private _simulationWasEnabled =
-        simulationEnabled _entity;
-
-    if (_useTransitFreeze) then
-    {
-        _frozenPosition =
-            getPosASL _entity;
-
-        _frozenVectorDir =
-            vectorDir _entity;
-
-        _frozenVectorUp =
-            vectorUp _entity;
-
-        _frozenVelocity =
-            velocity _entity;
-
-        _entity setVelocity
-        [
-            0,
-            0,
-            0
-        ];
-
-        if (_simulationWasEnabled) then
-        {
-            _entity enableSimulationGlobal false;
+            [_mode, _time, _snd] remoteExecCall ["MET_fnc_portalClientTransition", _players];
         };
     };
 
-    if (_useFade) then
-    {
-        [
-            _affectedPlayers,
-            "OUT",
-            _fadeTime,
-            _soundPath
-        ]
-        call _sendTransition;
+    // Entry state. With freeze it's what we teleport; without, we re-read after the fade.
+    private _captureState = { [getPosASL _entity, vectorDir _entity, vectorUp _entity, velocity _entity] };
+    private _state = call _captureState;
 
-        sleep _fadeTime;
+    // Which face it came in through, decided at ENTRY so walking during an unfrozen
+    // fade can't flip it. +1 = the source's forward (+f) face.
+    private _srcDir    = (triggerArea _source) # 2;
+    private _srcF      = [sin _srcDir, cos _srcDir, 0];
+    private _entrySide = [-1, 1] select ((((_state # 0) vectorDiff getPosASL _source) vectorDotProduct _srcF) >= 0);
+
+    private _simWasOn = simulationEnabled _entity;
+    if (_useFreeze) then
+    {
+        _entity setVelocity [0, 0, 0];
+        if (_simWasOn) then { _entity enableSimulationGlobal false };
     };
 
-    /*
-        Re-enable simulation immediately before relocation.
-    */
-    if (
-        _useTransitFreeze &&
-        {_simulationWasEnabled} &&
-        {!isNull _entity}
-    ) then
+    if (_useFade) then { ["OUT", _sound] call _transition; sleep _time };
+
+    if (_useFreeze && {_simWasOn} && {!isNull _entity}) then { _entity enableSimulationGlobal true };
+
+    if (!isNull _entity && {!isNull _source} && {!isNull _destination} && {local _entity}) then
     {
-        _entity enableSimulationGlobal true;
-    };
+        if (!_useFreeze) then { _state = call _captureState };
+        _state params ["_pos", "_vDir", "_vUp", "_vel"];
 
-    private _canTeleport =
-        !isNull _entity &&
-        {!isNull _source} &&
-        {!isNull _destination} &&
-        {local _entity};
+        // Lateral is measured on the source's LEFT so it mirrors, as in the original.
+        private _dstDir   = (triggerArea _destination) # 2;
+        private _srcLeft  = [-cos _srcDir, sin _srcDir, 0];
+        private _dstF     = [sin _dstDir, cos _dstDir, 0];
+        private _dstRight = [cos _dstDir, -sin _dstDir, 0];
 
-    if (_canTeleport) then
-    {
-        private _sourceDirection =
-            (triggerArea _source) # 2;
+        private _rel     = _pos vectorDiff getPosASL _source;
+        private _lateral = _rel vectorDotProduct _srcLeft;
 
-        private _destinationDirection =
-            (triggerArea _destination) # 2;
+        // Just outside the destination face on the entry side (was: mirrored depth,
+        // which landed you inside the volume).
+        private _exitDepth = _entrySide * (((triggerArea _destination) # 1) + 0.05);
 
-        private _travelRotation =
-            _destinationDirection -
-            _sourceDirection +
-            180;
+        private _newPos = (getPosASL _destination)
+            vectorAdd (_dstRight vectorMultiply _lateral)
+            vectorAdd (_dstF vectorMultiply _exitDepth)
+            vectorAdd [0, 0, _rel # 2];
 
-        private _sourceSin =
-            sin _sourceDirection;
-
-        private _sourceCos =
-            cos _sourceDirection;
-
-        private _destinationSin =
-            sin _destinationDirection;
-
-        private _destinationCos =
-            cos _destinationDirection;
-
-        private _sourceForward =
-        [
-            _sourceSin,
-            _sourceCos,
-            0
-        ];
-
-        /*
-            This is the source portal's left-facing vector. It replaces
-            calculating sourceRight and multiplying it by -1.
-        */
-        private _sourceEntryRight =
-        [
-            -_sourceCos,
-            _sourceSin,
-            0
-        ];
-
-        private _destinationForward =
-        [
-            _destinationSin,
-            _destinationCos,
-            0
-        ];
-
-        private _destinationRight =
-        [
-            _destinationCos,
-            -_destinationSin,
-            0
-        ];
-
-        private _sourcePosition =
-            getPosASL _source;
-
-        private _destinationPosition =
-            getPosASL _destination;
-
-        /*
-            A frozen transit uses the values captured upon entry. An unfrozen
-            transit uses the entity's current state when the fade completes.
-        */
-        private _entityPosition =
-            if (_useTransitFreeze) then
-            {
-                _frozenPosition
-            }
-            else
-            {
-                getPosASL _entity
-            };
-
-        private _entityVectorDir =
-            if (_useTransitFreeze) then
-            {
-                _frozenVectorDir
-            }
-            else
-            {
-                vectorDir _entity
-            };
-
-        private _entityVectorUp =
-            if (_useTransitFreeze) then
-            {
-                _frozenVectorUp
-            }
-            else
-            {
-                vectorUp _entity
-            };
-
-        private _entityVelocity =
-            if (_useTransitFreeze) then
-            {
-                _frozenVelocity
-            }
-            else
-            {
-                velocity _entity
-            };
-
-        private _relativeOffset =
-            _entityPosition vectorDiff
-            _sourcePosition;
-
-        private _lateralOffset =
-            _relativeOffset vectorDotProduct
-            _sourceEntryRight;
-
-        private _depthOffset =
-            _relativeOffset vectorDotProduct
-            _sourceForward;
-
-        private _newPosition =
-            _destinationPosition
-            vectorAdd
-            (
-                (
-                    _destinationRight
-                    vectorMultiply
-                    _lateralOffset
-                )
-                vectorAdd
-                (
-                    _destinationForward
-                    vectorMultiply
-                    _depthOffset
-                )
-            )
-            vectorAdd
-            [
-                0,
-                0,
-                _relativeOffset # 2
-            ];
-
-        /*
-            Calculate the rotation values once and reuse them for the
-            direction, up vector, and velocity.
-        */
-        private _rotationSin =
-            sin _travelRotation;
-
-        private _rotationCos =
-            cos _travelRotation;
-
-        private _rotateZ =
+        // Rotate dir, up and velocity about Z by the portal-to-portal turn.
+        private _turn = _dstDir - _srcDir + 180;
+        private _rotZ =
         {
-            params ["_vector"];
-
-            private _x =
-                _vector # 0;
-
-            private _y =
-                _vector # 1;
-
-            [
-                (_x * _rotationCos) +
-                    (_y * _rotationSin),
-
-                (_y * _rotationCos) -
-                    (_x * _rotationSin),
-
-                _vector # 2
-            ]
+            params ["_v"];
+            [(_v # 0) * cos _turn + (_v # 1) * sin _turn, (_v # 1) * cos _turn - (_v # 0) * sin _turn, _v # 2]
         };
 
-        private _newVectorDir =
-            [_entityVectorDir] call _rotateZ;
-
-        private _newVectorUp =
-            [_entityVectorUp] call _rotateZ;
-
-        private _newVelocity =
-            [_entityVelocity] call _rotateZ;
-
-        private _blockedObjects =
-            [_entity];
-
-        {
-            _blockedObjects pushBackUnique _x;
-        }
-        forEach crew _entity;
-
-        {
-            _x setVariable
-            [
-                "MET_portalBlockedID",
-                _destinationID,
-                true
-            ];
-        }
-        forEach _blockedObjects;
-
-        /*
-            Use one scheduled monitor for all blocked objects instead of
-            spawning a separate polling script for each object.
-        */
-        [
-            _blockedObjects,
-            _destination,
-            _destinationID
-        ]
-        spawn
-        {
-            params
-            [
-                "_objects",
-                "_trigger",
-                "_triggerID"
-            ];
-
-            private _remaining =
-                +_objects;
-
-            waitUntil
-            {
-                sleep 0.05;
-
-                if (isNull _trigger) exitWith
-                {
-                    _remaining = [];
-                    true
-                };
-
-                for "_index" from
-                    (count _remaining - 1)
-                    to 0
-                    step -1
-                do
-                {
-                    private _object =
-                        _remaining # _index;
-
-                    if (
-                        isNull _object ||
-                        {!(_object inArea _trigger)}
-                    ) then
-                    {
-                        if (
-                            !isNull _object &&
-                            {
-                                (
-                                    _object getVariable
-                                    [
-                                        "MET_portalBlockedID",
-                                        ""
-                                    ]
-                                )
-                                isEqualTo
-                                _triggerID
-                            }
-                        ) then
-                        {
-                            _object setVariable
-                            [
-                                "MET_portalBlockedID",
-                                "",
-                                true
-                            ];
-                        };
-
-                        _remaining deleteAt _index;
-                    };
-                };
-
-                _remaining isEqualTo []
-            };
-        };
-
-        _entity setVelocity
-        [
-            0,
-            0,
-            0
-        ];
-
-        _entity setPosASL
-            _newPosition;
-
-        _entity setVectorDirAndUp
-        [
-            _newVectorDir,
-            _newVectorUp
-        ];
-
-        _entity setVelocity
-            _newVelocity;
+        _entity setVelocity [0, 0, 0];
+        _entity setPosASL _newPos;
+        _entity setVectorDirAndUp [[_vDir] call _rotZ, [_vUp] call _rotZ];
+        _entity setVelocity ([_vel] call _rotZ);
     };
 
-    if (_useFade) then
-    {
-        [
-            _affectedPlayers,
-            "IN",
-            _fadeTime,
-            ""
-        ]
-        call _sendTransition;
+    if (_useFade) then { ["IN", ""] call _transition; sleep _time };
 
-        sleep _fadeTime;
-    };
-
-    [_entity] call _clearPending;
+    _entity setVariable ["MET_portalTeleportPending", false];
 };
 
 true

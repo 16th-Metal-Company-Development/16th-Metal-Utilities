@@ -130,7 +130,7 @@ class CfgFunctions
 
 		class Portals
 		{
-			file = "z\MET\addons\new_modules\functions\teleport";
+			file = "z\MET\addons\teleport_zone\functions\teleport";
 
 			class getPortalID {};
 			class modulePortal {};
